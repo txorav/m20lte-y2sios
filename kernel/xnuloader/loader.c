@@ -4858,6 +4858,56 @@ menu_status(const char *title, const char *l1, const char *l2, const char *l3, c
 	menu_flush();
 }
 
+static void
+menu_status_diag(const char *l3, const char *l4)
+{
+	menu_fill(0, 1200, (int)SCREEN.width, 280, 0x000000, 0);
+	if (l3 != NULL) {
+		menu_text_center(1240, l3, 3, 0x30d158);
+	}
+	if (l4 != NULL) {
+		menu_text_center(1360, l4, 3, 0x30d158);
+	}
+	clean_dcache(SCREEN.base + 1200ULL * SCREEN.stride, SCREEN.base + 1550ULL * SCREEN.stride);
+}
+
+static char *
+str_append(char *dst, const char *src)
+{
+	while (*src) {
+		*dst++ = *src++;
+	}
+	*dst = 0;
+	return dst;
+}
+
+static char *
+fmt_hex(char *dst, uint32_t val, int digits)
+{
+	for (int i = digits - 1; i >= 0; i--) {
+		uint32_t nib = (val >> (i * 4)) & 0xf;
+		*dst++ = "0123456789abcdef"[nib];
+	}
+	*dst = 0;
+	return dst;
+}
+
+static char *
+fmt_dec(char *dst, uint32_t val)
+{
+	char tmp[16];
+	int i = 0;
+	do {
+		tmp[i++] = "0123456789"[val % 10];
+		val /= 10;
+	} while (val);
+	while (i) {
+		*dst++ = tmp[--i];
+	}
+	*dst = 0;
+	return dst;
+}
+
 /*
  * Samsung's Download Mode, as `reboot download` asks for it (drivers/samsung/sec_reboot.c, exynos-reboot.c):
  * PMU INFORM2[23:16] = 0x4E (a normal reboot, not into the charging screen), INFORM3 = 0x12345601
@@ -4927,6 +4977,15 @@ static int ufn_done[2];                 /* a transfer on endpoint 1 finished: [0
 static uint64_t ufn_bytes[2];
 static int ufn_status[2];
 
+static uint32_t dbg_pump_calls;
+static uint32_t dbg_events;
+static uint32_t dbg_last_msg;
+static uint32_t dbg_setup_rt;
+static uint32_t dbg_setup_req;
+static uint32_t dbg_setup_val;
+static uint32_t dbg_setup_len;
+static uint64_t dbg_last_xfer_status;
+
 static void
 ufn_setup(const efi_usb_device_request *r)
 {
@@ -4982,7 +5041,7 @@ ufn_setup(const efi_usb_device_request *r)
 	if (data != ufn_ep0_buf) {
 		memcpy(ufn_ep0_buf, data, (size_t)len);
 	}
-	USBFN->transfer(USBFN, 0, UsbfnDirDeviceTx, &len, ufn_ep0_buf);
+	dbg_last_xfer_status = (uint64_t)USBFN->transfer(USBFN, 0, UsbfnDirDeviceTx, &len, ufn_ep0_buf);
 }
 
 /* one message from the driver: 0 nothing, 1 something */
@@ -4993,11 +5052,18 @@ ufn_pump(void)
 	uint64_t size = sizeof(efi_usbfn_message_payload);
 	efi_usbfn_message_payload p;
 
+	dbg_pump_calls++;
 	if (EFI_ERROR(USBFN->event_handler(USBFN, &msg, &size, &p)) || msg == EfiUsbMsgNone) {
 		return 0;
 	}
+	dbg_events++;
+	dbg_last_msg = msg;
 	switch (msg) {
 	case EfiUsbMsgSetupPacket:
+		dbg_setup_rt = p.udr.request_type;
+		dbg_setup_req = p.udr.request;
+		dbg_setup_val = p.udr.value;
+		dbg_setup_len = p.udr.length;
 		ufn_setup(&p.udr);
 		break;
 	case EfiUsbMsgEndpointStatusChangedRx:
@@ -5163,7 +5229,8 @@ ufn_start(void)
 		phy[0x50 / 4] |= (1u << 4) | (1u << 5);   /* UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID */
 		phy[0x50 / 4] &= ~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3)); /* clear sleep/suspend/pulldowns */
 		phy[0x54 / 4] |= (1u << 12) | (1u << 13); /* HSP_VBUSVLDEXT | HSP_VBUSVLDEXTSEL */
-		phy[0x54 / 4] |= (1u << 8) | (1u << 9);   /* HSP_COMMONONN | HSP_EN_UTMISUSPEND */
+		phy[0x54 / 4] |= (1u << 8);               /* HSP_COMMONONN */
+		phy[0x54 / 4] &= ~(1u << 9);              /* disable HSP_EN_UTMISUSPEND */
 
 		__asm__ volatile ("dsb sy\nisb" ::: "memory");
 		BS->stall(10000);
@@ -5281,12 +5348,54 @@ log_access(void)
 	}
 	/* (the last log is read from the flash when the host asks for it: oem lastlog) */
 	menu_status("Log access (USB)", "Connect the phone to the Mac, then:", "./y2s.sh ulog    the last log",
-	    "./y2s.sh uflash  a new build", "./y2s.sh uboot   boot iOS");
+	    NULL, NULL);
 	ufn_leave = 0;
 	usb_boot_asked = 0;
+	uint64_t last_diag = 0;
 	while (!ufn_leave && !usb_boot_asked) {
 		char cmd[128];
 		int64_t n;
+		uint64_t now = READ_SYSREG(CNTVCT_EL0);
+
+		if (now - last_diag > timer_freq() / 5) {
+			last_diag = now;
+			volatile uint32_t *dwc3 = (volatile uint32_t *)0x13600000ULL;
+			uint32_t dsts = dwc3[0xC70C / 4];
+			uint32_t dcfg = dwc3[0xC700 / 4];
+			uint32_t evcnt = dwc3[0xC40C / 4] & 0xffff;
+			uint32_t dalep = dwc3[0xC720 / 4];
+
+			char l3[64], l4[64];
+			char *p = l3;
+			p = str_append(p, "E:");
+			p = fmt_dec(p, dbg_events);
+			p = str_append(p, " M:");
+			p = fmt_dec(p, dbg_last_msg);
+			p = str_append(p, " S:");
+			p = fmt_hex(p, dbg_setup_rt, 2);
+			*p++ = ':';
+			p = fmt_hex(p, dbg_setup_req, 2);
+			*p++ = ':';
+			p = fmt_hex(p, dbg_setup_val, 4);
+			*p++ = ':';
+			p = fmt_hex(p, dbg_setup_len, 4);
+			p = str_append(p, " X:");
+			p = fmt_hex(p, (uint32_t)dbg_last_xfer_status, 4);
+			*p = 0;
+
+			p = l4;
+			p = str_append(p, "DSTS:");
+			p = fmt_hex(p, dsts, 8);
+			p = str_append(p, " EV:");
+			p = fmt_dec(p, evcnt);
+			p = str_append(p, " A:");
+			p = fmt_dec(p, (dcfg >> 3) & 0x7f);
+			p = str_append(p, " EP:");
+			p = fmt_hex(p, dalep, 4);
+			*p = 0;
+
+			menu_status_diag(l3, l4);
+		}
 
 		if (!ufn_configured) {
 			if (!ufn_pump()) {
