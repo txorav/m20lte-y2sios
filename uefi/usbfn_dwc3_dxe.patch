@@ -1,0 +1,112 @@
+diff --git a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Core.c b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Core.c
+index f1298ce..5c772fc 100644
+--- a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Core.c
++++ b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Core.c
+@@ -26,9 +26,7 @@ Dwc3AllocateDmaBuffer (
+ 
+   Status = gDS->SetMemorySpaceAttributes ((EFI_PHYSICAL_ADDRESS)(UINTN)Buffer, EFI_PAGES_TO_SIZE (Pages), EFI_MEMORY_UC);
+   if (EFI_ERROR (Status)) {
+-    DEBUG ((EFI_D_ERROR, "DWC3: Failed to set memory attribs! Status = %r\n", Status));
+-    FreeAlignedPages (Buffer, Pages);
+-    return NULL;
++    DEBUG ((EFI_D_WARN, "DWC3: Failed to set memory attribs! Status = %r (ignored)\n", Status));
+   }
+ 
+   if (PhysicalAddress != NULL) {
+@@ -113,11 +111,8 @@ Dwc3PhyInterfaceSetup (IN DWC3_DEV *Dev)
+   UINT32 Register;
+ 
+   Register = MmioRead32 (Dev->Base + DWC3_GUSB3PIPECTL (0));
+-
+-  if (Dev->Platform.SuperSpeedPhyDisabled) {
+-    Register |= DWC3_GUSB3PIPECTL_SUSPHY;
+-  } else {
+-    Register &= ~DWC3_GUSB3PIPECTL_SUSPHY;
++  Register &= ~DWC3_GUSB3PIPECTL_SUSPHY;
++  if (!Dev->Platform.SuperSpeedPhyDisabled) {
+     Register |= DWC3_GUSB3PIPECTL_DEP1P2P3_EN;
+   }
+ 
+@@ -257,7 +252,7 @@ Dwc3CoreInit (IN DWC3_DEV *Dev)
+   Register &= ~DWC3_GCTL_SCALEDOWN_MASK;
+   Register &= ~DWC3_GCTL_DISSCRAMBLE;
+   Register &= ~DWC3_GCTL_GBLHIBERNATIONEN;
+-  Register &= ~DWC3_GCTL_DSBLCLKGTNG;
++  Register |= DWC3_GCTL_DSBLCLKGTNG;
+   MmioWrite32 (Dev->Base + DWC3_GCTL, Register);
+ 
+   Dwc3FrameLengthAdjust (Dev);
+diff --git a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c
+index 74a5943..f1105d4 100644
+--- a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c
++++ b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c
+@@ -315,6 +315,8 @@ Dwc3StartTransfer (
+       }
+     }
+ 
++    WriteBackDataCacheRange (Endpoint->TrbPool, sizeof (DWC3_TRB) * 2);
++
+     Status = Dwc3SendEpCommand (Dev, PhysEpNum, DWC3_DEPCMD_STARTTRANSFER,
+                                 (UINT32)(Endpoint->TrbPoolPhys >> 32),
+                                 (UINT32)(Endpoint->TrbPoolPhys & 0xFFFFFFFF),
+@@ -482,6 +484,7 @@ Dwc3Ep0HandleSetup (IN DWC3_DEV *Dev)
+ {
+   EFI_USBFN_MESSAGE_PAYLOAD Payload;
+ 
++  InvalidateDataCacheRange (Dev->Ep0Buffer, sizeof (EFI_USB_DEVICE_REQUEST));
+   CopyMem (&Dev->SetupPacket, Dev->Ep0Buffer, sizeof (EFI_USB_DEVICE_REQUEST));
+ 
+   Dev->ThreeStageSetup = (BOOLEAN)(Dev->SetupPacket.Length != 0);
+@@ -557,6 +560,7 @@ Dwc3HandleEp0Event (
+           break;
+ 
+         case Dwc3Ep0StateData:
++          InvalidateDataCacheRange (Endpoint->TrbPool, sizeof (DWC3_TRB) * 2);
+           Transferred = Dwc3TrbBytesTransferred (Endpoint);
+ 
+           if (Dev->Ep0Bounced) {
+@@ -565,6 +569,7 @@ Dwc3HandleEp0Event (
+             }
+ 
+             if (Dev->Ep0BounceTarget != NULL && Transferred != 0) {
++              InvalidateDataCacheRange (Dev->Ep0Buffer, Transferred);
+               CopyMem (Dev->Ep0BounceTarget, Dev->Ep0Buffer, Transferred);
+             }
+ 
+@@ -641,6 +646,8 @@ Dwc3HandleEpEvent (
+         break;
+       }
+ 
++      InvalidateDataCacheRange (Endpoint->TrbPool, sizeof (DWC3_TRB) * 2);
++
+       if ((Endpoint->TrbPool[0].Control & DWC3_TRB_CTRL_HWO) != 0) {
+         break;
+       }
+@@ -816,6 +823,8 @@ Dwc3ProcessEvents (IN DWC3_DEV *Dev)
+     return EFI_NOT_READY;
+   }
+ 
++  InvalidateDataCacheRange (Dev->EventBuffer, DWC3_EVENT_BUFFER_SIZE);
++
+   while (Count >= sizeof (UINT32)) {
+     CopyMem (&Event, Dev->EventBuffer + Dev->EventPos, sizeof (UINT32));
+ 
+diff --git a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c
+index 76c31fa..65611ac 100644
+--- a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c
++++ b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c
+@@ -584,11 +584,11 @@ Dwc3Transfer (
+     }
+   }
+ 
+-  if (TrbLength != 0 && DmaBuffer == Buffer) {
++  if (TrbLength != 0) {
+     if (Direction == EfiUsbEndpointDirectionDeviceTx) {
+-      WriteBackDataCacheRange (Buffer, TrbLength);
++      WriteBackDataCacheRange (DmaBuffer, TrbLength);
+     } else {
+-      WriteBackInvalidateDataCacheRange (Buffer, TrbLength);
++      WriteBackInvalidateDataCacheRange (DmaBuffer, TrbLength);
+     }
+   }
+ 

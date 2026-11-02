@@ -26,7 +26,7 @@ typedef struct {
 // Raw GPT partition that receives the text log (read back from Android).
 // m20lte has no logdump; recovery's first 4 MiB hold the boot image, so the
 // log starts at +4 MiB (same policy as kernel/xnuloader/loader.c).
-#define XNU_LOG_PARTITION  L"recovery"
+#define XNU_LOG_PARTITION  L"RECOVERY"
 #define XNU_LOG_OFFSET     0x00400000ULL
 
 #define XNU_MARKER_MAGIC  0x584E5521 // "XNU!"

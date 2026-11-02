@@ -1,0 +1,103 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
+index 7264cf3..a7f0306 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c
+@@ -166,7 +166,14 @@ SetFrameBufferModeDetails (
+ 
+   // Set Frame Buffer Range
+   mFrameBuffer.Mode->FrameBufferBase = BaseAddress;
+-  mFrameBuffer.Mode->FrameBufferSize = Width * Height * (ColorDepth / 8);
++  {
++    UINT32 Stride = FixedPcdGet32 (PcdFrameBufferStride);
++    if (Stride == 0) {
++      Stride = Width;
++    }
++    mFrameBuffer.Mode->Info->PixelsPerScanLine = Stride;
++    mFrameBuffer.Mode->FrameBufferSize = (UINT64)Stride * Height * (ColorDepth / 8);
++  }
+ 
+   // Set Mode Info Version
+   mFrameBuffer.Mode->Info->Version = 0;
+@@ -174,7 +181,13 @@ SetFrameBufferModeDetails (
+   // Set Frame Buffer Infos
+   mFrameBuffer.Mode->Info->HorizontalResolution = Width;
+   mFrameBuffer.Mode->Info->VerticalResolution   = Height;
+-  mFrameBuffer.Mode->Info->PixelsPerScanLine    = Width;
++  {
++    UINT32 Stride = FixedPcdGet32 (PcdFrameBufferStride);
++    if (Stride == 0) {
++      Stride = Width;
++    }
++    mFrameBuffer.Mode->Info->PixelsPerScanLine    = Stride;
++  }
+ 
+   // Set Pixel Format
+   switch (ColorDepth) {
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+index 5f42554..573d0d6 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+@@ -27,6 +27,7 @@
+ 
+ [FixedPcd]
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferStride
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth
+ 
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb..1953eda 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -22,6 +22,7 @@
+ #include <Configuration/BootDevices.h>
+ 
+ #include "BootManager.h"
++#include "XnuLoader.h"
+ 
+ //
+ // Global Variables
+@@ -206,6 +207,9 @@ PlatformBootManagerUnableToBoot ()
+   // Execute Secondary Unable To Boot
+   DeviceBootManagerUnableToBoot ();
+ 
++  // HackiOS: hand over to the XNU loader payload (does not return if it starts).
++  XnuLoaderMain ();
++
+   // Display No Boot OS Logo
+   Status = DisplayBootGraphic (BG_NO_BOOT_OS);
+   if (EFI_ERROR (Status)) {
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..27709a6 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -14,6 +14,7 @@
+ 
+ [Sources]
+   BootManager.c
++  XnuLoader.c
+   KeyCallback.c
+ 
+ [Packages]
+@@ -48,3 +49,5 @@
+   gKeypadDeviceProtocolGuid
+   gEfiGraphicsOutputProtocolGuid
+   gEfiSimpleTextInputExProtocolGuid
++  gEfiBlockIoProtocolGuid
++  gEfiPartitionInfoProtocolGuid
+diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+index 99cd697..cf18177 100644
+--- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
++++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+@@ -19,8 +19,9 @@
+   #
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|0|UINT32|0x0000A000
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|0|UINT32|0x0000A001
+-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|0|UINT8|0x0000A002
+-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0|UINT32|0x0000A003
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferStride|0|UINT32|0x0000A002
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|0|UINT8|0x0000A003
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0|UINT32|0x0000A004
+ 
+   #
+   # Timer

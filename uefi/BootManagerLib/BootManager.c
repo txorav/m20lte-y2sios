@@ -148,27 +148,22 @@ PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
 {
   EFI_STATUS                   Status;
   EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
-  BOOLEAN                      BootManagerFlag;
 
   // Unregister Key Callback
   UnregisterKeyCallback ();
 
-  // Get Boot Manager Flag
-  BootManagerFlag = EnterBootManager ();
-  if (BootManagerFlag == FALSE) {
-    return;
+  if (EnterBootManager ()) {
+    // If Vol Up was held at power-on, open UEFI Setup menu
+    Status = MsBootOptionsLibGetBootManagerMenu (&LoadOption, NULL);
+    if (!EFI_ERROR (Status)) {
+      EfiBootManagerBoot           (&LoadOption);
+      EfiBootManagerFreeLoadOption (&LoadOption);
+      return;
+    }
   }
 
-  // Get Boot Manager Load Option
-  Status = MsBootOptionsLibGetBootManagerMenu (&LoadOption, NULL);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "%a: Failed to get Boot Manager Load Option! Status = %r", __FUNCTION__, Status));
-    return;
-  }
-
-  // Execute Boot Manager Load Option
-  EfiBootManagerBoot           (&LoadOption);
-  EfiBootManagerFreeLoadOption (&LoadOption);
+  // Default: hand over to HackiOS / XNU loader
+  XnuLoaderMain ();
 }
 
 VOID
@@ -202,13 +197,18 @@ VOID
 EFIAPI
 PlatformBootManagerUnableToBoot ()
 {
-  EFI_STATUS Status;
+  EFI_STATUS                   Status;
+  EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
 
   // Execute Secondary Unable To Boot
   DeviceBootManagerUnableToBoot ();
 
-  // HackiOS: hand over to the XNU loader payload (does not return if it starts).
-  XnuLoaderMain ();
+  // Fallback to Boot Manager Menu instead of failing
+  Status = MsBootOptionsLibGetBootManagerMenu (&LoadOption, NULL);
+  if (!EFI_ERROR (Status)) {
+    EfiBootManagerBoot (&LoadOption);
+    EfiBootManagerFreeLoadOption (&LoadOption);
+  }
 
   // Display No Boot OS Logo
   Status = DisplayBootGraphic (BG_NO_BOOT_OS);

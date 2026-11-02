@@ -20,6 +20,5 @@
   UefiLib
   TimerLib
   DebugLib
+  IoLib
 
-[Protocols]
-  gEfiGpioProtocolGuid

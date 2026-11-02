@@ -57,18 +57,41 @@ Con (
   ...)
 {
   CHAR16  Buf[256];
+  CHAR8   AsciiBuf[256];
   VA_LIST Marker;
 
-  if (gST->ConOut == NULL) {
-    return;
-  }
   VA_START (Marker, Format);
   UnicodeVSPrint (Buf, sizeof (Buf), Format, Marker);
   VA_END (Marker);
-  gST->ConOut->OutputString (gST->ConOut, Buf);
+
+  if (gST->ConOut != NULL) {
+    gST->ConOut->OutputString (gST->ConOut, Buf);
+  }
+
+  UnicodeStrToAsciiStrS (Buf, AsciiBuf, sizeof (AsciiBuf));
+  Log ("%a", AsciiBuf);
 }
 
 #define READ_SYSREG(Name) ({ UINT64 _Value; __asm__ volatile ("mrs %0, " #Name : "=r" (_Value)); _Value; })
+
+STATIC
+INTN
+StrCaseCmp (
+  IN CONST CHAR16 *S1,
+  IN CONST CHAR16 *S2
+  )
+{
+  while (*S1 != L'\0') {
+    CHAR16 C1 = (*S1 >= L'a' && *S1 <= L'z') ? (*S1 - L'a' + L'A') : *S1;
+    CHAR16 C2 = (*S2 >= L'a' && *S2 <= L'z') ? (*S2 - L'a' + L'A') : *S2;
+    if (C1 != C2) {
+      return (INTN)(C1 - C2);
+    }
+    S1++;
+    S2++;
+  }
+  return (*S2 == L'\0') ? 0 : -1;
+}
 
 STATIC
 EFI_BLOCK_IO_PROTOCOL *
@@ -93,7 +116,8 @@ FindPartition (
       continue;
     }
 
-    if (StrnCmp (Info->Info.Gpt.PartitionName, Name, 36) != 0) {
+    if (StrnCmp (Info->Info.Gpt.PartitionName, Name, 36) != 0 &&
+        StrCaseCmp (Info->Info.Gpt.PartitionName, Name) != 0) {
       continue;
     }
 
@@ -304,34 +328,35 @@ XnuLoaderMain ()
 {
   EFI_TIME Time;
 
-  Con (L"\n[XNU] XnuLoaderMain entered\n");
-
-  // Normally does not return
-  StartPayloadLoader ();
-
+  // Allocate Log Buffer first so all console and diagnostic lines are recorded
   mLog = AllocateZeroPool (LOG_SIZE);
   if (mLog != NULL) {
     Log ("== XNULOADER LOG v1 ==\n");
-
     if (!EFI_ERROR (gRT->GetTime (&Time, NULL))) {
       Log ("time=%04d-%02d-%02d %02d:%02d:%02d\n", Time.Year, Time.Month, Time.Day, Time.Hour, Time.Minute, Time.Second);
     }
-
-    FlushLog ();
-    LogCpu ();
-    FlushLog ();
-    LogDisplay ();
-    FlushLog ();
-    LogMemoryMap ();
-    FlushLog ();
-    LogPayload ();
-    FlushLog ();
-    LogPersistence ();
-    Log ("== END ==\n");
-    FlushLog ();
   }
 
-  // The phone is unattended: always come back to Android.
-  Con (L"[XNU] no loader started -> cold reset\n");
+  Con (L"\n[XNU] XnuLoaderMain entered\n");
+
+  LogCpu ();
+  LogDisplay ();
+  LogMemoryMap ();
+  LogPayload ();
+  LogPersistence ();
+  FlushLog ();
+
+  // Start the payload loader (loader.efi)
+  StartPayloadLoader ();
+
+  Log ("== END ==\n");
+  FlushLog ();
+
+  // Hold for 10 seconds so on-screen console is visible to the user
+  Con (L"\n[XNU] Holding 10 seconds before reset...\n");
+  gBS->Stall (10000000);
+
+  // Return to Android
+  Con (L"[XNU] Cold resetting...\n");
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }

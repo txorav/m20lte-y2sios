@@ -53,8 +53,17 @@
   #
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|1080
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2340
-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferStride|1088
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferStride|1080
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
+
+[PcdsPatchableInModule]
+  #
+  # Video Setup Resolution
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution|1080
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoVerticalResolution|2340
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutColumn|135
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutRow|123
 
 [LibraryClasses]
   #
@@ -74,6 +83,11 @@
   # Input Libraries
   #
   KeypadDeviceLib|m20ltePkg/Library/KeypadDeviceLib/KeypadDeviceLib.inf
+
+  #
+  # USB Function Libraries
+  #
+  PlatformUsbfnLib|m20ltePkg/Library/PlatformUsbfnLib/PlatformUsbfnLib.inf
 
 [Components]
   #

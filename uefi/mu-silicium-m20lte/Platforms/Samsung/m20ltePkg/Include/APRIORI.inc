@@ -32,6 +32,7 @@ APRIORI DXE {
   INF SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
 
   INF SamsungPkg/Drivers/RngDxe/RngDxe.inf
+  INF SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
 
   INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf

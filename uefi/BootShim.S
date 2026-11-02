@@ -20,7 +20,7 @@ _Start:
   mov   x4, x1
   ldr   x5, =FD_BASE
   cmp   x4, x5
-  beq   _Entry
+  beq   _Flush
   ldr   x6,  =FD_SIZE
 
 _CopyLoop:
@@ -29,26 +29,22 @@ _CopyLoop:
   subs  x6, x6, #16
   b.ne  _CopyLoop
 
-#ifdef PAYLOAD_BASE
-  /* x4 now points just past the FD: an optional "XNUP" payload may follow */
-  ldr   w2, [x4]
-  movz  w3, #0x4E58
-  movk  w3, #0x5055, lsl #16
-  cmp   w2, w3
-  b.ne  _NoPayload
-  ldr   w6, [x4, #4]    /* Payload Size */
-  add   x6, x6, #23     /* Header + Round Up to 16 */
-  and   x6, x6, #~15
-  movz  x5, #(PAYLOAD_BASE >> 16), lsl #16
+_Flush:
+  /* Cache Maintenance: Clean D-cache to PoC & Invalidate for copied range */
+  ldr   x10, =FD_BASE
+  ldr   x12, =FD_SIZE
+.Lflush_loop:
+  dc    civac, x10
+  add   x10, x10, #64
+  subs  x12, x12, #64
+  b.gt  .Lflush_loop
 
-_PayloadLoop:
-  ldp   x2, x3, [x4], #16
-  stp   x2, x3, [x5], #16
-  subs  x6, x6, #16
-  b.ne  _PayloadLoop
+  dsb   sy
+  isb
+  ic    iallu
+  dsb   sy
+  isb
 
-_NoPayload:
-#endif
   ldr   x5, =FD_BASE
 
 _Entry:

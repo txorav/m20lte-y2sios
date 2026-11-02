@@ -40,7 +40,7 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define RESIDENT_RD_RESERVE 0x30000000ULL         /* RAM that must remain for the kernel itself */
 #define PAGE_SIZE_MAX       0x4000ULL
 
-#define LOG_PARTITION       u"recovery"   /* y2s has no logdump: park the log in the recovery image */
+#define LOG_PARTITION       u"RECOVERY"   /* y2s has no logdump: park the log in the recovery image */
 #define LOG_OFFSET          0x00400000ULL /* m20: recovery +4 MB; 8 MiB log, clear of kernel at recovery +12 MB */
 #define CHECKPOINT_SELFTEST 999
 #define PANIC_LOG_SIZE      0x80000u
@@ -314,7 +314,9 @@ find_partition(const char16 *want)
 			continue;
 		}
 		for (unsigned k = 0; k < 36; k++) {
-			if (info->name[k] != want[k]) {
+			char16 c1 = (info->name[k] >= 'A' && info->name[k] <= 'Z') ? (info->name[k] + ('a' - 'A')) : info->name[k];
+			char16 c2 = (want[k] >= 'A' && want[k] <= 'Z') ? (want[k] + ('a' - 'A')) : want[k];
+			if (c1 != c2) {
 				match = 0;
 				break;
 			}
@@ -4741,7 +4743,7 @@ menu_draw(int selected, const char *banner, int countdown)
 
 	menu_fill(0, 0, w, (int)SCREEN.height, 0x000000, 0);
 	menu_text_center(300, "HackiOS", 10, 0xffffff);
-	menu_text_center(500, "Galaxy S20+  -  iOS 16.5", 3, 0x8e8e93);
+	menu_text_center(500, PLAT == &platform_m20lte ? "Galaxy M20  -  iOS" : "Galaxy S20+  -  iOS 16.5", 3, 0x8e8e93);
 	if (banner != NULL && banner[0] != 0) {
 		menu_text_center(640, banner, 3, 0xffd60a);
 	}
@@ -4862,20 +4864,32 @@ menu_status(const char *title, const char *l1, const char *l2, const char *l3, c
  * (SEC_RESET_REASON_DOWNLOAD), RST_STAT cleared, the software reset.
  */
 #define Y2S_PMU                 0x15860000ULL
+#define M20_PMU                 0x11C80000ULL
 static void
 reboot_download(void)
 {
-	volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)Y2S_PMU;
-	uint32_t v = pmu[0x808 / 4];
+	if (PLAT == &platform_y2s) {
+		volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)Y2S_PMU;
+		uint32_t v = pmu[0x808 / 4];
 
-	v &= ~(0xffu << 16);
-	v |= 0x4eu << 16;
-	pmu[0x808 / 4] = v;
-	pmu[0x80c / 4] = 0x12345601;
-	__asm__ volatile ("dsb sy" ::: "memory");
-	pmu[0x404 / 4] = 0;
-	pmu[0x3a00 / 4] = 1u << 1;
-	__asm__ volatile ("dsb sy" ::: "memory");
+		v &= ~(0xffu << 16);
+		v |= 0x4eu << 16;
+		pmu[0x808 / 4] = v;
+		pmu[0x80c / 4] = 0x12345601;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		pmu[0x404 / 4] = 0;
+		pmu[0x3a00 / 4] = 1u << 1;
+		__asm__ volatile ("dsb sy" ::: "memory");
+	} else if (PLAT == &platform_m20lte) {
+		volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)M20_PMU;
+		/* Exynos 7904 / 7885: INFORM2 = SEC_POWER_RESET, INFORM3 = SEC_RESET_REASON_DOWNLOAD (0x12345671) */
+		pmu[0x808 / 4] = 0x12345678;
+		pmu[0x80c / 4] = 0x12345671;
+		__asm__ volatile ("dsb sy\nisb" ::: "memory");
+		pmu[0x404 / 4] = 0;
+		pmu[0x400 / 4] = 1;
+		__asm__ volatile ("dsb sy\nisb" ::: "memory");
+	}
 	BS->stall(1000000);
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 }
@@ -4883,12 +4897,24 @@ reboot_download(void)
 static void
 power_off(void)
 {
-	volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)Y2S_PMU;
-
+	if (PLAT == &platform_y2s) {
+		volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)Y2S_PMU;
+		/* (sec_power_off: PS_HOLD low; with a charger in, S-Boot comes back to the charging screen) */
+		pmu[0x30c / 4] &= ~(1u << 8);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	} else if (PLAT == &platform_m20lte) {
+		volatile uint32_t *pmu = (volatile uint32_t *)(uintptr_t)M20_PMU;
+		pmu[0x808 / 4] = 0; /* SEC_POWER_OFF: enter charging screen if charger connected */
+		pmu[0x80c / 4] = 0;
+		/* Exynos 7904 / 7885 PS_HOLD_CONTROL is at PMU + 0x330c; bit 8 low powers off PMIC */
+		pmu[0x330c / 4] &= ~(1u << 8);
+		pmu[0x30c / 4] &= ~(1u << 8);
+		__asm__ volatile ("dsb sy\nisb" ::: "memory");
+		for (int i = 0; i < 50; i++) {
+			BS->stall(20000);
+		}
+	}
 	ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
-	/* (sec_power_off: PS_HOLD low; with a charger in, S-Boot comes back to the charging screen) */
-	pmu[0x30c / 4] &= ~(1u << 8);
-	__asm__ volatile ("dsb sy" ::: "memory");
 	BS->stall(2000000);
 }
 
@@ -5060,6 +5086,33 @@ ufn_tx(const uint8_t *data, uint64_t len)
 	return ufn_wait(1);
 }
 
+static char ufn_error_buf[64];
+static const char *ufn_error = "(no EFI_USBFN_IO_PROTOCOL)";
+
+static const char *
+ufn_err_format(const char *prefix, uint64_t val)
+{
+	int p = 0;
+	while (prefix[p] && p < 30) {
+		ufn_error_buf[p] = prefix[p];
+		p++;
+	}
+	ufn_error_buf[p++] = ' ';
+	ufn_error_buf[p++] = '0';
+	ufn_error_buf[p++] = 'x';
+	char tmp[16];
+	int i = 0;
+	do {
+		tmp[i++] = "0123456789abcdef"[val % 16];
+		val /= 16;
+	} while (val);
+	while (i && p < 63) {
+		ufn_error_buf[p++] = tmp[--i];
+	}
+	ufn_error_buf[p] = 0;
+	return ufn_error_buf;
+}
+
 static int
 ufn_start(void)
 {
@@ -5079,19 +5132,54 @@ ufn_start(void)
 	if (EFI_ERROR(BS->locate_protocol(&guid, NULL, (void **)&USBFN))) {
 		print("usb: no EFI_USBFN_IO_PROTOCOL\n");
 		USBFN = NULL;
+		ufn_error = "no EFI_USBFN_IO_PROTOCOL";
 		return 0;
 	}
 	s = USBFN->start_controller(USBFN);
 	print("usb: UsbfnDwc3: start %x\n", s);
+	if (EFI_ERROR(s)) {
+		ufn_error = ufn_err_format("start_controller failed", (uint64_t)s);
+		return 0;
+	}
+
+	if (PLAT == &platform_m20lte) {
+		volatile uint32_t *dwc3 = (volatile uint32_t *)0x13600000ULL;
+		volatile uint32_t *phy = (volatile uint32_t *)0x135D0000ULL;
+
+		/* 1. Force PIPE3 override and low power on Exynos PHY so DWC3 does not wait for SS clock */
+		phy[0x04 / 4] |= (1u << 16) | (1u << 18); /* LINKCTRL_PIPE3_FORCE_EN | LINKCTRL_PIPE3_FORCE_RX_ELEC_IDLE */
+		phy[0x04 / 4] &= ~(1u << 17);             /* ~LINKCTRL_PIPE3_FORCE_PHY_STATUS */
+		phy[0x48 / 4] |= (1u << 4);               /* PMA_LOW_PWRN */
+
+		/* 2. Clear SUSPHY and ENBLSLPM on DWC3 GUSB3PIPECTL and GUSB2PHYCFG */
+		dwc3[0xC2C0 / 4] &= ~(1u << 17);          /* GUSB3PIPECTL(0): clear SUSPHY */
+		dwc3[0xC200 / 4] &= ~(1u << 6);           /* GUSB2PHYCFG(0): clear SUSPHY */
+		dwc3[0xC200 / 4] &= ~(1u << 8);           /* GUSB2PHYCFG(0): clear ENBLSLPM */
+
+		/* 3. Disable clock gating in GCTL so command processor runs */
+		dwc3[0xC110 / 4] |= (1u << 0);            /* GCTL: DWC3_GCTL_DSBLCLKGTNG (bit 0) */
+
+		/* 4. Ensure VBUS is forced valid in PHY */
+		phy[0x50 / 4] |= (1u << 4) | (1u << 5);   /* UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID */
+		phy[0x50 / 4] &= ~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3)); /* clear sleep/suspend/pulldowns */
+		phy[0x54 / 4] |= (1u << 12) | (1u << 13); /* HSP_VBUSVLDEXT | HSP_VBUSVLDEXTSEL */
+		phy[0x54 / 4] &= ~(1u << 8);              /* ~HSP_COMMONONN */
+
+		__asm__ volatile ("dsb sy\nisb" ::: "memory");
+		BS->stall(10000);
+	}
+
 	s = USBFN->configure_enable_endpoints(USBFN, &info);
 	print("usb: endpoints %x\n", s);
 	if (EFI_ERROR(s)) {
+		ufn_error = ufn_err_format("enable_endpoints failed", (uint64_t)s);
 		return 0;
 	}
 	if (usb_rx_buf == NULL) {
 		uint64_t at = 0;
 
 		if (EFI_ERROR(BS->allocate_pages(AllocateAnyPages, EfiLoaderData, (2 * USB_CHUNK) >> 12, &at))) {
+			ufn_error = "allocate_pages failed";
 			return 0;
 		}
 		usb_rx_buf = (uint8_t *)(uintptr_t)at;
@@ -5184,7 +5272,7 @@ log_access(void)
 		}
 	}
 	if (!ufn_start()) {
-		menu_status("Log access", "USB could not be started", "(no EFI_USBFN_IO_PROTOCOL)", NULL, NULL);
+		menu_status("Log access", "USB could not be started", ufn_error, NULL, NULL);
 		while (menu_key() != 's') {
 			BS->stall(20000);
 			wdt_pet();
@@ -5414,8 +5502,8 @@ efi_main(efi_handle image, efi_system_table *st)
 		usb_command_loop();
 	}
 
-	/* y2s: the boot menu (Boot iOS by itself after 3 s, Log access over USB, Download Mode) */
-	if (have_payload && PLAT == &platform_y2s && SCREEN.base != 0 && !pi.usb_mode) {
+	/* the boot menu (Boot iOS by itself after 3 s, Log access over USB, Download Mode) */
+	if (have_payload && (PLAT == &platform_y2s || PLAT == &platform_m20lte) && SCREEN.base != 0 && !pi.usb_mode) {
 		y2s_menu_loop();
 	}
 	/* One-shot mode: run the kernel that came with the image, then reset. */

@@ -7,15 +7,17 @@
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 
-#include <Protocol/EFIGpio.h>
+#define EXYNOS7904_PINCTRL_ALIVE_BASE  0x11CB0000
+#define EXYNOS7904_GPA1_OFFSET         0x00000060
+#define EXYNOS7904_GPA1_CON            (EXYNOS7904_PINCTRL_ALIVE_BASE + EXYNOS7904_GPA1_OFFSET + 0x00)
+#define EXYNOS7904_GPA1_DAT            (EXYNOS7904_PINCTRL_ALIVE_BASE + EXYNOS7904_GPA1_OFFSET + 0x04)
 
-EFI_GPIO_PROTOCOL *mGpioProtocol;
+#define PIN_VOL_UP    BIT5
+#define PIN_VOL_DOWN  BIT6
+#define PIN_POWER     BIT7
 
 typedef struct {
   KEY_CONTEXT EfiKeyContext;
-  UINT8       BankNumber;
-  UINT8       BankId;
-  UINT8       Pin;
 } KEY_CONTEXT_PRIVATE;
 
 UINTN gBitmapScanCodes[BITMAP_NUM_WORDS(0x18)]    = {0};
@@ -45,9 +47,9 @@ KeySetState (
 
   if (UnicodeChar && UnicodeChar < 0x7f) {
     if (Value) {
-      BitmapSet(gBitmapUnicodeChars, ScanCode);
+      BitmapSet(gBitmapUnicodeChars, UnicodeChar);
     } else {
-      BitmapClear(gBitmapUnicodeChars, ScanCode);
+      BitmapClear(gBitmapUnicodeChars, UnicodeChar);
     }
   }
 }
@@ -66,7 +68,7 @@ KeyGetState (
   }
 
   if (UnicodeChar && UnicodeChar < 0x7f) {
-    if (!BitmapTest(gBitmapUnicodeChars, ScanCode)) {
+    if (!BitmapTest(gBitmapUnicodeChars, UnicodeChar)) {
       return FALSE;
     }
   }
@@ -177,69 +179,19 @@ STATIC KEY_CONTEXT_PRIVATE KeyContextVolumeUp;
 STATIC KEY_CONTEXT_PRIVATE KeyContextVolumeDown;
 STATIC KEY_CONTEXT_PRIVATE KeyContextPower;
 
-STATIC KEY_CONTEXT_PRIVATE *KeyList[] = { &KeyContextVolumeUp, &KeyContextVolumeDown, &KeyContextPower };
-
-STATIC
-VOID
-KeypadInitializeKeyContextPrivate (KEY_CONTEXT_PRIVATE *Context)
-{
-  Context->BankNumber = 0;
-  Context->BankId     = 0;
-  Context->Pin        = 0;
-}
-
-STATIC
-KEY_CONTEXT_PRIVATE*
-KeypadKeyCodeToKeyContext (UINT32 KeyCode)
-{
-  if (KeyCode == 115) {
-    return &KeyContextVolumeUp;
-  } else if (KeyCode == 116) {
-    return &KeyContextVolumeDown;
-  } else if (KeyCode == 117) {
-    return &KeyContextPower;
-  }
-
-  return NULL;
-}
-
 RETURN_STATUS
 EFIAPI
 KeypadDeviceConstructor ()
 {
-  EFI_STATUS           Status;
-  KEY_CONTEXT_PRIVATE *StaticContext;
-  UINTN                Index;
+  KeypadDeviceReset (NULL);
 
-  // Reset all keys
-  for (Index = 0; Index < (sizeof(KeyList) / sizeof(KeyList[0])); Index++) {
-    KeypadInitializeKeyContextPrivate(KeyList[Index]);
-  }
-
-  // Locate Gpio Protocol
-  Status = gBS->LocateProtocol (&gEfiGpioProtocolGuid, NULL, (VOID *)&mGpioProtocol);
-  if (!EFI_ERROR (Status)) {
-    // Configure keys
-    /// Volume Up Button
-    StaticContext             = KeypadKeyCodeToKeyContext (115);
-    StaticContext->BankNumber = 1;
-    StaticContext->BankId     = BANK_ID_A;
-    StaticContext->Pin        = 0x5;
-
-    /// Volume Down Button
-    StaticContext             = KeypadKeyCodeToKeyContext (116);
-    StaticContext->BankNumber = 1;
-    StaticContext->BankId     = BANK_ID_A;
-    StaticContext->Pin        = 0x6;
-
-    /// Power Button
-    StaticContext             = KeypadKeyCodeToKeyContext (117);
-    StaticContext->BankNumber = 1;
-    StaticContext->BankId     = BANK_ID_A;
-    StaticContext->Pin        = 0x7;
-  } else {
-    DEBUG ((EFI_D_ERROR, "%a: Failed to Locate GPIO Protocol! Status = %r\n", __FUNCTION__, Status));
-  }
+  DEBUG ((
+    EFI_D_INFO,
+    "%a: Exynos 7904 Keypad MMIO init: GPA1_CON=0x%08x, GPA1_DAT=0x%08x\n",
+    __FUNCTION__,
+    MmioRead32 (EXYNOS7904_GPA1_CON),
+    MmioRead32 (EXYNOS7904_GPA1_DAT)
+  ));
 
   return RETURN_SUCCESS;
 }
@@ -248,13 +200,13 @@ EFI_STATUS
 EFIAPI
 KeypadDeviceReset (KEYPAD_DEVICE_PROTOCOL *This)
 {
-  LibKeyInitializeKeyContext(&KeyContextVolumeUp.EfiKeyContext);
+  LibKeyInitializeKeyContext (&KeyContextVolumeUp.EfiKeyContext);
   KeyContextVolumeUp.EfiKeyContext.KeyData.Key.ScanCode   = SCAN_UP;
 
-  LibKeyInitializeKeyContext(&KeyContextVolumeDown.EfiKeyContext);
+  LibKeyInitializeKeyContext (&KeyContextVolumeDown.EfiKeyContext);
   KeyContextVolumeDown.EfiKeyContext.KeyData.Key.ScanCode = SCAN_DOWN;
 
-  LibKeyInitializeKeyContext(&KeyContextPower.EfiKeyContext);
+  LibKeyInitializeKeyContext (&KeyContextPower.EfiKeyContext);
   KeyContextPower.EfiKeyContext.KeyData.Key.UnicodeChar   = CHAR_CARRIAGE_RETURN;
 
   return EFI_SUCCESS;
@@ -266,23 +218,35 @@ KeypadDeviceGetKeys (
   KEYPAD_RETURN_API      *KeypadReturnApi,
   UINT64                  Delta)
 {
-  EFI_STATUS Status    = EFI_SUCCESS;
-  BOOLEAN    IsPressed = FALSE;
+  UINT32         Gpa1Dat;
+  BOOLEAN        VolUpPressed;
+  BOOLEAN        VolDownPressed;
+  BOOLEAN        PowerPressed;
+  STATIC UINT32  PrevGpa1Dat = 0xFFFFFFFF;
 
-  if (mGpioProtocol == NULL) {
-    return EFI_SUCCESS;
+  Gpa1Dat = MmioRead32 (EXYNOS7904_GPA1_DAT);
+
+  // Buttons are active-low: pin is pulled to GND (0) when pressed
+  VolUpPressed   = (Gpa1Dat & PIN_VOL_UP) == 0;
+  VolDownPressed = (Gpa1Dat & PIN_VOL_DOWN) == 0;
+  PowerPressed   = (Gpa1Dat & PIN_POWER) == 0;
+
+  if (Gpa1Dat != PrevGpa1Dat) {
+    DEBUG ((
+      EFI_D_INFO,
+      "%a: Key state change! DAT=0x%08x (VolUp=%d, VolDown=%d, Power=%d)\n",
+      __FUNCTION__,
+      Gpa1Dat,
+      VolUpPressed,
+      VolDownPressed,
+      PowerPressed
+    ));
+    PrevGpa1Dat = Gpa1Dat;
   }
 
-  for (UINTN Index = 0; Index < (sizeof(KeyList) / sizeof(KeyList[0])); Index++) {
-    KEY_CONTEXT_PRIVATE *Context = KeyList[Index];
-
-    Status = mGpioProtocol->GetState (Context->BankId, Context->BankNumber, Context->Pin, &IsPressed);
-    if (EFI_ERROR (Status)) {
-      return Status;
-    }
-
-    LibKeyUpdateKeyStatus (&Context->EfiKeyContext, KeypadReturnApi, !IsPressed, Delta);
-  }
+  LibKeyUpdateKeyStatus (&KeyContextVolumeUp.EfiKeyContext, KeypadReturnApi, VolUpPressed, Delta);
+  LibKeyUpdateKeyStatus (&KeyContextVolumeDown.EfiKeyContext, KeypadReturnApi, VolDownPressed, Delta);
+  LibKeyUpdateKeyStatus (&KeyContextPower.EfiKeyContext, KeypadReturnApi, PowerPressed, Delta);
 
   return EFI_SUCCESS;
 }
