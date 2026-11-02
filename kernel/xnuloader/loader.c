@@ -733,7 +733,7 @@ static const struct platform *const platforms[] = {
 
 /* ------------------------------------------------------------------------ */
 
-static void
+static void __attribute__((unused))
 reboot(void)
 {
 	hc_take_back("before the reset");
@@ -2550,7 +2550,10 @@ static int64_t
 run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
     uint64_t budget)
 {
-	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t daif = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+#ifndef GIC_V2
+	uint64_t group1 = 0;
+#endif
 	int64_t status;
 	int arrived = 0, watching_only = 0;
 
@@ -4985,6 +4988,8 @@ static uint32_t dbg_setup_req;
 static uint32_t dbg_setup_val;
 static uint32_t dbg_setup_len;
 static uint64_t dbg_last_xfer_status;
+static uint64_t dbg_last_ev_status;
+static uint32_t dbg_last_ev_msg;
 
 static void
 ufn_setup(const efi_usb_device_request *r)
@@ -5053,7 +5058,10 @@ ufn_pump(void)
 	efi_usbfn_message_payload p;
 
 	dbg_pump_calls++;
-	if (EFI_ERROR(USBFN->event_handler(USBFN, &msg, &size, &p)) || msg == EfiUsbMsgNone) {
+	efi_status s = USBFN->event_handler(USBFN, &msg, &size, &p);
+	dbg_last_ev_status = (uint64_t)s;
+	dbg_last_ev_msg = msg;
+	if (EFI_ERROR(s) || msg == EfiUsbMsgNone) {
 		return 0;
 	}
 	dbg_events++;
@@ -5361,26 +5369,19 @@ log_access(void)
 			last_diag = now;
 			volatile uint32_t *dwc3 = (volatile uint32_t *)0x13600000ULL;
 			uint32_t dsts = dwc3[0xC70C / 4];
-			uint32_t dcfg = dwc3[0xC700 / 4];
 			uint32_t evcnt = dwc3[0xC40C / 4] & 0xffff;
-			uint32_t dalep = dwc3[0xC720 / 4];
+			uint32_t evsz = dwc3[0xC408 / 4];
 
 			char l3[64], l4[64];
 			char *p = l3;
-			p = str_append(p, "E:");
-			p = fmt_dec(p, dbg_events);
-			p = str_append(p, " M:");
-			p = fmt_dec(p, dbg_last_msg);
+			p = str_append(p, "P:");
+			p = fmt_dec(p, dbg_pump_calls);
 			p = str_append(p, " S:");
-			p = fmt_hex(p, dbg_setup_rt, 2);
-			*p++ = ':';
-			p = fmt_hex(p, dbg_setup_req, 2);
-			*p++ = ':';
-			p = fmt_hex(p, dbg_setup_val, 4);
-			*p++ = ':';
-			p = fmt_hex(p, dbg_setup_len, 4);
-			p = str_append(p, " X:");
-			p = fmt_hex(p, (uint32_t)dbg_last_xfer_status, 4);
+			p = fmt_hex(p, (uint32_t)dbg_last_ev_status, 4);
+			p = str_append(p, " M:");
+			p = fmt_dec(p, dbg_last_ev_msg);
+			p = str_append(p, " E:");
+			p = fmt_dec(p, dbg_events);
 			*p = 0;
 
 			p = l4;
@@ -5388,10 +5389,8 @@ log_access(void)
 			p = fmt_hex(p, dsts, 8);
 			p = str_append(p, " EV:");
 			p = fmt_dec(p, evcnt);
-			p = str_append(p, " A:");
-			p = fmt_dec(p, (dcfg >> 3) & 0x7f);
-			p = str_append(p, " EP:");
-			p = fmt_hex(p, dalep, 4);
+			p = str_append(p, " SZ:");
+			p = fmt_hex(p, evsz, 8);
 			*p = 0;
 
 			menu_status_diag(l3, l4);

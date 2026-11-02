@@ -99,16 +99,18 @@ def build_boot_image(shim_path, fd_path, payload_path, dt_path, out_path, cmdlin
     print(f"  Trailer: SEANDROIDENFORCE")
 
     # Generate Odin-flashable .tar.md5
-    tar_path = out_path.replace('.img', '-recovery.tar.md5')
-    temp_tar = out_path + '.tar'
-    temp_recovery = os.path.join(os.path.dirname(out_path), 'recovery.img')
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    out_base = os.path.basename(out_path)
+    tar_path = os.path.join(out_dir, out_base.replace('.img', '-recovery.tar.md5'))
+    temp_tar = os.path.join(out_dir, out_base + '.tar')
+    temp_recovery = os.path.join(out_dir, 'recovery.img')
     with open(temp_recovery, 'wb') as f:
         f.write(image_bytes)
     
-    subprocess.check_call(['tar', '-H', 'ustar', '-cf', temp_tar, 'recovery.img'],
-                          cwd=os.path.dirname(out_path))
+    subprocess.check_call(['tar', '-H', 'ustar', '-cf', os.path.basename(temp_tar), 'recovery.img'],
+                          cwd=out_dir)
     md5 = subprocess.check_output(['md5sum', '-t', os.path.basename(temp_tar)],
-                                  cwd=os.path.dirname(out_path))
+                                  cwd=out_dir)
     with open(temp_tar, 'ab') as f:
         f.write(md5)
     os.rename(temp_tar, tar_path)
