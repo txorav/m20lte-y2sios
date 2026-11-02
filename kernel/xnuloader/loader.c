@@ -5163,7 +5163,7 @@ ufn_start(void)
 		phy[0x50 / 4] |= (1u << 4) | (1u << 5);   /* UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID */
 		phy[0x50 / 4] &= ~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3)); /* clear sleep/suspend/pulldowns */
 		phy[0x54 / 4] |= (1u << 12) | (1u << 13); /* HSP_VBUSVLDEXT | HSP_VBUSVLDEXTSEL */
-		phy[0x54 / 4] |= (1u << 8);               /* HSP_COMMONONN */
+		phy[0x54 / 4] |= (1u << 8) | (1u << 9);   /* HSP_COMMONONN | HSP_EN_UTMISUSPEND */
 
 		__asm__ volatile ("dsb sy\nisb" ::: "memory");
 		BS->stall(10000);
