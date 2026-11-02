@@ -37,7 +37,7 @@ index f1298ce..5c772fc 100644
  
    Dwc3FrameLengthAdjust (Dev);
 diff --git a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c
-index 74a5943..f1105d4 100644
+index 74a5943..10629e7 100644
 --- a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c
 +++ b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/Dwc3Endpoint.c
 @@ -315,6 +315,8 @@ Dwc3StartTransfer (
@@ -49,7 +49,17 @@ index 74a5943..f1105d4 100644
      Status = Dwc3SendEpCommand (Dev, PhysEpNum, DWC3_DEPCMD_STARTTRANSFER,
                                  (UINT32)(Endpoint->TrbPoolPhys >> 32),
                                  (UINT32)(Endpoint->TrbPoolPhys & 0xFFFFFFFF),
-@@ -482,6 +484,7 @@ Dwc3Ep0HandleSetup (IN DWC3_DEV *Dev)
+@@ -405,6 +407,9 @@ Dwc3Ep0ResetState (IN DWC3_DEV *Dev)
+   Dev->Ep0Bounced       = FALSE;
+ 
+   Dwc3EndTransfer (Dev, DWC3_EP0_IN);
++  Dwc3EndTransfer (Dev, DWC3_EP0_OUT);
++  Dev->Endpoints[DWC3_EP0_OUT].TransferStarted = FALSE;
++  Dev->Endpoints[DWC3_EP0_IN].TransferStarted  = FALSE;
+ }
+ 
+ VOID
+@@ -482,6 +487,7 @@ Dwc3Ep0HandleSetup (IN DWC3_DEV *Dev)
  {
    EFI_USBFN_MESSAGE_PAYLOAD Payload;
  
@@ -57,7 +67,7 @@ index 74a5943..f1105d4 100644
    CopyMem (&Dev->SetupPacket, Dev->Ep0Buffer, sizeof (EFI_USB_DEVICE_REQUEST));
  
    Dev->ThreeStageSetup = (BOOLEAN)(Dev->SetupPacket.Length != 0);
-@@ -557,6 +560,7 @@ Dwc3HandleEp0Event (
+@@ -557,6 +563,7 @@ Dwc3HandleEp0Event (
            break;
  
          case Dwc3Ep0StateData:
@@ -65,7 +75,7 @@ index 74a5943..f1105d4 100644
            Transferred = Dwc3TrbBytesTransferred (Endpoint);
  
            if (Dev->Ep0Bounced) {
-@@ -565,6 +569,7 @@ Dwc3HandleEp0Event (
+@@ -565,6 +572,7 @@ Dwc3HandleEp0Event (
              }
  
              if (Dev->Ep0BounceTarget != NULL && Transferred != 0) {
@@ -73,7 +83,7 @@ index 74a5943..f1105d4 100644
                CopyMem (Dev->Ep0BounceTarget, Dev->Ep0Buffer, Transferred);
              }
  
-@@ -641,6 +646,8 @@ Dwc3HandleEpEvent (
+@@ -641,6 +649,8 @@ Dwc3HandleEpEvent (
          break;
        }
  
@@ -82,7 +92,58 @@ index 74a5943..f1105d4 100644
        if ((Endpoint->TrbPool[0].Control & DWC3_TRB_CTRL_HWO) != 0) {
          break;
        }
-@@ -816,6 +823,8 @@ Dwc3ProcessEvents (IN DWC3_DEV *Dev)
+@@ -682,7 +692,6 @@ Dwc3HandleDeviceEvent (
+   UINT16                    BulkMaxPacket;
+   UINT8                     Index;
+   BOOLEAN                   Suspended;
+-  BOOLEAN                   Ep0Rearm;
+ 
+   ZeroMem (&Payload, sizeof (Payload));
+ 
+@@ -708,10 +717,11 @@ Dwc3HandleDeviceEvent (
+       Register &= ~DWC3_DCFG_DEVADDR_MASK;
+       MmioWrite32 (Dev->Base + DWC3_DCFG, Register);
+ 
+-      for (Index = DWC3_EP0_IN + 1; Index < Dev->NumPhysicalEps; Index++) {
+-        if (Dev->Endpoints[Index].Enabled) {
++      for (Index = 0; Index < Dev->NumPhysicalEps; Index++) {
++        if (Dev->Endpoints[Index].TransferStarted) {
+           Dwc3EndTransfer (Dev, Index);
+-          Dev->Endpoints[Index].TransferBuffer = NULL;
++          Dev->Endpoints[Index].TransferBuffer  = NULL;
++          Dev->Endpoints[Index].TransferStarted = FALSE;
+         }
+       }
+ 
+@@ -746,10 +756,13 @@ Dwc3HandleDeviceEvent (
+           break;
+       }
+ 
+-      Ep0Rearm = (BOOLEAN)(!Dev->Endpoints[DWC3_EP0_OUT].TransferStarted);
++      Dwc3EndTransfer (Dev, DWC3_EP0_OUT);
++      Dwc3EndTransfer (Dev, DWC3_EP0_IN);
++      Dev->Endpoints[DWC3_EP0_OUT].TransferStarted = FALSE;
++      Dev->Endpoints[DWC3_EP0_IN].TransferStarted  = FALSE;
+ 
+-      Dwc3EnableEndpoint (Dev, DWC3_EP0_OUT, DWC3_DEPCMD_TYPE_CONTROL, Ep0MaxPacket, (BOOLEAN)!Ep0Rearm);
+-      Dwc3EnableEndpoint (Dev, DWC3_EP0_IN, DWC3_DEPCMD_TYPE_CONTROL, Ep0MaxPacket, (BOOLEAN)!Ep0Rearm);
++      Dwc3EnableEndpoint (Dev, DWC3_EP0_OUT, DWC3_DEPCMD_TYPE_CONTROL, Ep0MaxPacket, FALSE);
++      Dwc3EnableEndpoint (Dev, DWC3_EP0_IN, DWC3_DEPCMD_TYPE_CONTROL, Ep0MaxPacket, FALSE);
+ 
+       BulkMaxPacket = (UINT16)((Dev->Speed >= UsbBusSpeedHigh) ? 512 : 64);
+ 
+@@ -761,9 +774,7 @@ Dwc3HandleDeviceEvent (
+         Dwc3EnableEndpoint (Dev, Index, Dev->Endpoints[Index].EpType, BulkMaxPacket, FALSE);
+       }
+ 
+-      if (Ep0Rearm) {
+-        Dwc3Ep0OutStart (Dev);
+-      }
++      Dwc3Ep0OutStart (Dev);
+ 
+       Payload.ubs = Dev->Speed;
+       Dwc3PushMessage (Dev, EfiUsbMsgBusEventSpeed, &Payload);
+@@ -816,6 +827,8 @@ Dwc3ProcessEvents (IN DWC3_DEV *Dev)
      return EFI_NOT_READY;
    }
  
@@ -92,10 +153,24 @@ index 74a5943..f1105d4 100644
      CopyMem (&Event, Dev->EventBuffer + Dev->EventPos, sizeof (UINT32));
  
 diff --git a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c
-index 76c31fa..65611ac 100644
+index 76c31fa..a63e3ad 100644
 --- a/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c
 +++ b/Silicon/Samsung/SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.c
-@@ -584,11 +584,11 @@ Dwc3Transfer (
+@@ -575,6 +575,13 @@ Dwc3Transfer (
+       if (TrbLength > DWC3_EP0_BOUNCE_SIZE) {
+         TrbLength = DWC3_EP0_BOUNCE_SIZE;
+       }
++    } else {
++      if (TrbLength > DWC3_EP0_BOUNCE_SIZE) {
++        return EFI_INVALID_PARAMETER;
++      }
++
++      CopyMem (Dev->Ep0Buffer, Buffer, TrbLength);
++      DmaBuffer = Dev->Ep0Buffer;
+     }
+   } else {
+     TrbType = DWC3_TRBCTL_NORMAL;
+@@ -584,11 +591,11 @@ Dwc3Transfer (
      }
    }
  

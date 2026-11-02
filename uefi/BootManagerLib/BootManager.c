@@ -158,7 +158,7 @@ PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
     if (!EFI_ERROR (Status)) {
       EfiBootManagerBoot           (&LoadOption);
       EfiBootManagerFreeLoadOption (&LoadOption);
-      return;
+      // If user exits UEFI menu, fall through to HackiOS loader rather than failing
     }
   }
 
@@ -209,6 +209,9 @@ PlatformBootManagerUnableToBoot ()
     EfiBootManagerBoot (&LoadOption);
     EfiBootManagerFreeLoadOption (&LoadOption);
   }
+
+  // Always boot HackiOS / XNU loader if no other OS was booted
+  XnuLoaderMain ();
 
   // Display No Boot OS Logo
   Status = DisplayBootGraphic (BG_NO_BOOT_OS);
