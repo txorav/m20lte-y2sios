@@ -10,7 +10,7 @@ if [ "$(uname -s)" = Darwin ]; then
 	# Build natively on macOS: GNU userland from Homebrew + the two macOS shims.
 	. "$DARWIN_REDWOOD/common/macos-env.sh"
 else
-	export PATH=$XNUDEPS/host/bin:$PATH
+	export PATH=$XNUDEPS/host/bin:/media/dev/3A3E549FFDB4573D/pox-begoker/kerdevdep/clang/bin:$PATH
 fi
 export XNU_SDK_PATH=$XNUDEPS/sdk/iPhoneOS16.5.xnu.sdk
 export XNU_SDK_VERSION=16.5

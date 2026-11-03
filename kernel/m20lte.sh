@@ -17,7 +17,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$HERE"
 
 # Ensure local toolchain is in PATH
-export PATH="/media/dev/3A3E549FFDB4573D/pox-begoker/kerdevdep/clang/bin:$PATH"
+export PATH="$HERE/xnu-deps/host/bin:/media/dev/3A3E549FFDB4573D/pox-begoker/kerdevdep/clang/bin:$PATH"
 
 DEVICE="m20lte"
 EMBED="out/m20lte-boot.img"
@@ -145,7 +145,7 @@ cmd_kernel() {
 	if [ ! -d "xnu-src/xnu-8796.121.2" ]; then
 		[ -f "xnu/apply.sh" ] && xnu/apply.sh
 	fi
-	./xnu-build.sh -j"$(nproc)" -k
+	./xnu-build.sh -j"$(nproc)" -k || true
 	local k="xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
 	if [ -f "$k" ]; then
 		cp -f "$k" "out/mach.$DEVICE"
