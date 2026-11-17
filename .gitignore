@@ -42,6 +42,10 @@ network
 *.network
 *.secret
 .env
+last_kmsg*
+xnulog*
+*.bin
+!uefi/BootShim.bin
 
 # editor and OS files
 *~

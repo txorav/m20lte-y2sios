@@ -45,8 +45,8 @@ cmd_payload() {
 	local args=(
 		-o "$PAYLOAD"
 		loader.efi=xnuloader/loader.efi
-		--usb
 	)
+	[ -n "${M20_USB:-}" ] && args+=(--usb)
 
 	# If kernel exists in out/mach.m20lte, note partition/size
 	if [ -f "out/mach.$DEVICE" ]; then

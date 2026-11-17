@@ -81,11 +81,12 @@ sboot (Samsung stock bootloader)
 
 ## Standalone Mu-Silicium UEFI
 
-The UEFI firmware layer is maintained as an independent, standalone project in **[Mu-Silicium](file:///media/dev/3A3E549FFDB4573D/Mu-Silicium)** (`Platforms/Samsung/m20ltePkg`).
+The UEFI firmware layer is maintained as an independent repository at [txorav/mu-silicium-m20lte](https://github.com/txorav/mu-silicium-m20lte) (`Platforms/Samsung/m20ltePkg`).
 
 Mu-Silicium can be developed, built, and tested independently:
 ```bash
-cd /media/dev/3A3E549FFDB4573D/Mu-Silicium
+git clone https://github.com/txorav/mu-silicium-m20lte.git Mu-Silicium
+cd Mu-Silicium
 ./setup_env.sh
 python3 build_uefi.py -d m20lte
 ```

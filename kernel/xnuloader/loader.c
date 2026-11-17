@@ -294,16 +294,51 @@ clean_dcache(uint64_t start, uint64_t end)
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
+static uint64_t
+storage_connect_all(void)
+{
+	efi_handle *handles = NULL;
+	uint64_t count = 0;
+
+	if (BS == NULL || BS->connect_controller == NULL) {
+		return 0;
+	}
+	if (EFI_ERROR(BS->locate_handle_buffer(AllHandles, NULL, NULL, &count, &handles)) || handles == NULL) {
+		return 0;
+	}
+	for (uint64_t i = 0; i < count; i++) {
+		BS->connect_controller(handles[i], NULL, NULL, 1);
+	}
+	BS->free_pool(handles);
+	return count;
+}
+
+static char kernel_fail_reason[80] = "iOS did not start";
+
+static void
+set_kernel_fail(const char *reason)
+{
+	unsigned i = 0;
+	while (i < sizeof(kernel_fail_reason) - 1 && reason[i] != 0) {
+		kernel_fail_reason[i] = reason[i];
+		i++;
+	}
+	kernel_fail_reason[i] = 0;
+}
+
 static efi_block_io *
 find_partition(const char16 *want)
 {
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
-	efi_handle *handles;
-	uint64_t count;
+	efi_handle *handles = NULL;
+	uint64_t count = 0;
 
-	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
-		return NULL;
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles)) || count == 0) {
+		storage_connect_all();
+		if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
+			return NULL;
+		}
 	}
 	for (uint64_t i = 0; i < count; i++) {
 		efi_partition_info *info;
@@ -2995,6 +3030,245 @@ static uint64_t win_base, win_size; /* XNU's physical memory window, claimed onc
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static char last_result[64] = "idle";
 
+#include "menu_font.h"
+
+/* the panel, through the firmware's framebuffer */
+static uint32_t
+menu_rgb(uint32_t rgb)
+{
+	/* GOP pixel format 0 is RGBX in memory (R first), 1 BGRX */
+	if (GOP != NULL && GOP->mode->info->pixel_format == 0) {
+		return ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
+	}
+	return rgb;
+}
+
+static void
+menu_fill(int x, int y, int w, int h, uint32_t rgb, int radius)
+{
+	uint32_t c = menu_rgb(rgb);
+
+	for (int j = 0; j < h; j++) {
+		int py = y + j;
+
+		if (py < 0 || py >= (int)SCREEN.height) {
+			continue;
+		}
+		uint32_t *row = (uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)py * SCREEN.stride);
+		int inset = 0;
+
+		if (radius > 0 && (j < radius || j >= h - radius)) {
+			int dy = j < radius ? radius - 1 - j : j - (h - radius);
+
+			/* the first x of the row inside a corner circle of this radius */
+			inset = radius;
+			while (inset > 0 && (radius - inset) * (radius - inset) + dy * dy < radius * radius) {
+				inset--;
+			}
+		}
+		for (int i = inset; i < w - inset; i++) {
+			int px = x + i;
+
+			if (px >= 0 && px < (int)SCREEN.width) {
+				row[px] = c;
+			}
+		}
+	}
+}
+
+static int
+menu_text_width(const char *s, int scale)
+{
+	return (int)str_len(s) * 8 * scale;
+}
+
+static void
+menu_text(int x, int y, const char *s, int scale, uint32_t rgb)
+{
+	uint32_t c = menu_rgb(rgb);
+
+	for (; *s; s++, x += 8 * scale) {
+		const unsigned char *glyph = menu_font + (unsigned char)*s * 16;
+
+		for (int gy = 0; gy < 16; gy++) {
+			for (int gx = 0; gx < 8; gx++) {
+				if (!(glyph[gy] & (1u << gx))) {
+					continue;
+				}
+				for (int sy = 0; sy < scale; sy++) {
+					int py = y + gy * scale + sy;
+
+					if (py < 0 || py >= (int)SCREEN.height) {
+						continue;
+					}
+					uint32_t *row = (uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)py * SCREEN.stride);
+
+					for (int sx = 0; sx < scale; sx++) {
+						int px = x + gx * scale + sx;
+
+						if (px >= 0 && px < (int)SCREEN.width) {
+							row[px] = c;
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+static void
+menu_text_center(int y, const char *s, int scale, uint32_t rgb)
+{
+	menu_text(((int)SCREEN.width - menu_text_width(s, scale)) / 2, y, s, scale, rgb);
+}
+
+static void
+menu_flush(void)
+{
+	clean_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
+}
+
+/* a key, or 0 for none: 'u' up, 'd' down, 's' select */
+static int
+menu_key(void)
+{
+	efi_simple_text_input *in = (efi_simple_text_input *)ST->con_in;
+	efi_input_key key;
+
+	if (in == NULL || EFI_ERROR(in->read_key_stroke(in, &key))) {
+		return 0;
+	}
+	if (key.scan_code == EFI_SCAN_UP || key.scan_code == EFI_SCAN_LEFT) {
+		return 'u';
+	}
+	if (key.scan_code == EFI_SCAN_DOWN || key.scan_code == EFI_SCAN_RIGHT) {
+		return 'd';
+	}
+	if (key.unicode_char == '\r' || key.unicode_char == '\n' || key.scan_code == EFI_SCAN_ESC) {
+		return 's';
+	}
+	return 'x';
+}
+
+/* ------------------------------------------------------------------------ */
+/* Graphical On-Screen Boot Debugger Console                                */
+/* ------------------------------------------------------------------------ */
+
+static int boot_dbg_y = 95;
+
+static void
+boot_dbg_init(void)
+{
+	if (SCREEN.base == 0) return;
+	boot_dbg_y = 95;
+	menu_fill(0, 0, (int)SCREEN.width, (int)SCREEN.height, 0x050510, 0);
+	menu_fill(0, 0, (int)SCREEN.width, 80, 0x1c1c1e, 0);
+	menu_text(40, 24, "HackiOS Boot Debug Console", 3, 0x0a84ff);
+	menu_text((int)SCREEN.width - 320, 28, "Galaxy M20", 2, 0x8e8e93);
+	menu_fill(0, 80, (int)SCREEN.width, 3, 0x0a84ff, 0);
+	menu_flush();
+}
+
+static void
+boot_dbg_log(const char *msg, uint32_t rgb)
+{
+	if (SCREEN.base == 0) {
+		print("%s\n", msg);
+		return;
+	}
+	if (boot_dbg_y > (int)SCREEN.height - 130) {
+		/* Reset console to top if full */
+		menu_fill(0, 83, (int)SCREEN.width, (int)SCREEN.height - 83, 0x050510, 0);
+		boot_dbg_y = 95;
+	}
+	menu_text(40, boot_dbg_y, msg, 2, rgb);
+	boot_dbg_y += 34;
+	menu_flush();
+	print("%s\n", msg);
+}
+
+static void
+boot_dbg_printf(uint32_t rgb, const char *fmt, ...)
+{
+	char buf[256];
+	unsigned idx = 0;
+	__builtin_va_list ap;
+	__builtin_va_start(ap, fmt);
+	for (; *fmt && idx < sizeof(buf) - 1; fmt++) {
+		if (*fmt != '%') {
+			buf[idx++] = *fmt;
+			continue;
+		}
+		fmt++;
+		if (*fmt == 's') {
+			const char *s = __builtin_va_arg(ap, const char *);
+			if (s == NULL) s = "(null)";
+			while (*s && idx < sizeof(buf) - 1) buf[idx++] = *s++;
+		} else if (*fmt == 'x' || *fmt == 'd') {
+			uint64_t v = __builtin_va_arg(ap, uint64_t);
+			unsigned base = (*fmt == 'x') ? 16 : 10;
+			char tmp[24];
+			int i = 0;
+			do {
+				tmp[i++] = "0123456789abcdef"[v % base];
+				v /= base;
+			} while (v);
+			while (i && idx < sizeof(buf) - 1) buf[idx++] = tmp[--i];
+		} else {
+			buf[idx++] = *fmt;
+		}
+	}
+	buf[idx] = 0;
+	__builtin_va_end(ap);
+	boot_dbg_log(buf, rgb);
+}
+
+static void
+boot_dbg_pause(const char *reason)
+{
+	if (reason != NULL && reason[0] != 0) {
+		boot_dbg_printf(0xff453a, ">> %s", reason);
+	}
+	boot_dbg_log("--------------------------------------------------", 0x3a3a3c);
+	boot_dbg_log("Press Power or Volume key to return to menu...", 0xffd60a);
+	menu_flush();
+	while (menu_key() != 0) {
+		BS->stall(20000);
+		wdt_pet();
+	}
+	while (menu_key() == 0) {
+		BS->stall(20000);
+		wdt_pet();
+	}
+}
+
+static void
+boot_dbg_list_partitions(void)
+{
+	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+	efi_handle *handles = NULL;
+	uint64_t count = 0;
+
+	if (!EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles)) && count > 0) {
+		boot_dbg_printf(0xffd60a, "Discovered %d GPT partition(s) in UEFI:", count);
+		for (uint64_t i = 0; i < count && i < 20; i++) {
+			efi_partition_info *info;
+			if (!EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) && info->type == 2) {
+				char name[37];
+				int k = 0;
+				for (; k < 36 && info->name[k] != 0; k++) {
+					name[k] = (char)info->name[k];
+				}
+				name[k] = 0;
+				boot_dbg_printf(0x8e8e93, "  [%d] %s", (uint64_t)(i + 1), name);
+			}
+		}
+		BS->free_pool(handles);
+	} else {
+		boot_dbg_log("No GPT partitions found in UEFI handle database!", 0xff453a);
+	}
+}
+
 static void
 set_result(const char *what, uint64_t a, uint64_t b)
 {
@@ -3230,12 +3504,26 @@ read_partition_into(const char *part, uint64_t off, void *dest, uint64_t len)
 	uint64_t bs, lba, left = len, done = 0;
 
 	if (bio == NULL || bio->media == NULL) {
+		storage_connect_all();
+		bio = find_partition_ascii(part);
+	}
+	if (bio == NULL || bio->media == NULL) {
 		print("storage: no partition '%s'\n", part);
+		boot_dbg_printf(0xff453a, "      ERROR: Partition '%s' NOT FOUND in UEFI!", part);
+		boot_dbg_list_partitions();
+		char msg[80] = "storage: no partition '";
+		unsigned p = 23, k = 0;
+		while (part[k] && p < sizeof(msg) - 2) msg[p++] = part[k++];
+		msg[p++] = '\'';
+		msg[p] = 0;
+		set_kernel_fail(msg);
 		return 0;
 	}
 	bs = bio->media->block_size;
 	if (bs == 0 || (off % bs) != 0) {
 		print("storage: bad offset %x\n", off);
+		boot_dbg_printf(0xff453a, "      ERROR: Bad partition offset 0x%x (block size %d)", off, bs);
+		set_kernel_fail("storage: bad offset");
 		return 0;
 	}
 	/* ReadBlocks wants whole blocks; callers bound the useful bytes separately. */
@@ -3243,6 +3531,8 @@ read_partition_into(const char *part, uint64_t off, void *dest, uint64_t len)
 	if (len == 0 || off / bs > bio->media->last_block ||
 	    len / bs > bio->media->last_block + 1 - off / bs) {
 		print("storage: read %x at %x is outside '%s'\n", len, off, part);
+		boot_dbg_printf(0xff453a, "      ERROR: Read 0x%x at offset 0x%x is outside partition '%s'!", len, off, part);
+		set_kernel_fail("storage: read outside partition");
 		return 0;
 	}
 	left = len;
@@ -3251,6 +3541,8 @@ read_partition_into(const char *part, uint64_t off, void *dest, uint64_t len)
 		uint64_t chunk = left > (4ULL << 20) ? (4ULL << 20) : left;
 		if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, lba, chunk, d + done))) {
 			print("storage: read failed at %x\n", off + done);
+			boot_dbg_printf(0xff453a, "      ERROR: eMMC read block failed at offset 0x%x", off + done);
+			set_kernel_fail("storage: read block failed");
 			return 0;
 		}
 		done += chunk;
@@ -3265,17 +3557,33 @@ load_kernel_from_partition(const char *part, uint64_t off, uint64_t requested)
 {
 	uint64_t size = requested != 0 ? requested : DOWNLOAD_MAX_SIZE;
 
+	boot_dbg_printf(0xffffff, "[3/7] Loading Mach-O kernel from '%s'...", part);
+	boot_dbg_printf(0x8e8e93, "      Offset: 0x%x, Size: %d bytes (0x%x)", off, size, size);
+
 	if (!ensure_kernel_stage(size)) {
+		set_kernel_fail("cannot alloc kernel staging");
+		boot_dbg_log("      ERROR: Cannot allocate kernel staging buffer in DRAM!", 0xff453a);
+		boot_dbg_pause("Kernel staging allocation failed.");
 		return 0;
 	}
+	boot_dbg_printf(0x8e8e93, "      Staging buffer allocated at pa 0x%x", (uint64_t)(uintptr_t)kernel_stage);
+
 	if (!read_partition_into(part, off, kernel_stage, size)) {
+		boot_dbg_log("      ERROR: Failed to read kernel from eMMC partition!", 0xff453a);
+		boot_dbg_pause("Kernel partition read failed.");
 		return 0;
 	}
-	if (*(const uint32_t *)kernel_stage != 0xfeedfacf) {
-		print("kernel: bad Mach-O magic %x at '%s'+%x\n", (uint64_t)*(const uint32_t *)kernel_stage, part, off);
+	uint32_t magic = *(const uint32_t *)kernel_stage;
+	if (magic != 0xfeedfacf) {
+		print("kernel: bad Mach-O magic %x at '%s'+%x\n", (uint64_t)magic, part, off);
+		boot_dbg_printf(0xff453a, "      ERROR: Bad Mach-O magic 0x%x! (expected 0xfeedfacf)", (uint64_t)magic);
+		boot_dbg_printf(0xffd60a, "      HINT: Kernel binary is missing on partition '%s' at offset 0x%x", part, off);
+		set_kernel_fail("bad Mach-O magic on disk");
+		boot_dbg_pause("Kernel Mach-O validation failed.");
 		return 0;
 	}
 	kernel_image_size = size;
+	boot_dbg_printf(0x30d158, "      Mach-O Header verified: 0xfeedfacf (ARM64)");
 	print("kernel: read %x bytes from '%s' at %x (ksize %x)\n", size, part, off, requested);
 	return 1;
 }
@@ -3295,11 +3603,33 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint32_t desc_ver;
 	struct payload_info pi;
 
+	boot_dbg_init();
+	boot_dbg_log("Starting HackiOS boot sequence...", 0x0a84ff);
+
+	boot_dbg_log("[1/7] Connecting storage controllers...", 0xffffff);
+	uint64_t n_ctrl = storage_connect_all();
+	boot_dbg_printf(0x30d158, "      Storage controllers connected (%d handles)", n_ctrl);
+
 	if (!parse_payload(&pi, 1)) {
 		print("no payload\n");
+		boot_dbg_log("ERROR: No valid XNUP payload found in memory!", 0xff453a);
+		set_kernel_fail("no payload");
+		boot_dbg_pause("Payload parse failed.");
 		return 0;
 	}
 	if (pi.kernel == NULL && pi.kpart[0] != 0) {
+		boot_dbg_printf(0xffffff, "[2/7] Searching for partition '%s'...", pi.kpart);
+		efi_block_io *bio = find_partition_ascii(pi.kpart);
+		if (bio == NULL || bio->media == NULL) {
+			boot_dbg_printf(0xff453a, "      ERROR: Partition '%s' NOT FOUND in UEFI!", pi.kpart);
+			boot_dbg_list_partitions();
+			set_kernel_fail("kernel partition not found");
+			boot_dbg_pause("Missing kernel partition.");
+			return 0;
+		}
+		boot_dbg_printf(0x30d158, "      Partition '%s' found (block size %d, blocks %d)",
+			pi.kpart, bio->media->block_size, bio->media->last_block + 1);
+
 		if (!load_kernel_from_partition(pi.kpart, pi.koff, pi.ksize)) {
 			return 0;
 		}
@@ -3308,10 +3638,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (pi.kernel == NULL) {
 		print("no kernel in payload\n");
+		boot_dbg_log("ERROR: No kernel in payload and no kpart configured!", 0xff453a);
+		set_kernel_fail("no kernel");
+		boot_dbg_pause("Kernel not found.");
 		return 0;
 	}
 	if (pi.kernel_size == 0) {
 		print("kernel entry has no size\n");
+		boot_dbg_log("ERROR: Kernel entry has zero size!", 0xff453a);
+		set_kernel_fail("kernel size 0");
+		boot_dbg_pause("Zero-size kernel.");
 		return 0;
 	}
 	if (pi.ramdisk == NULL && pi.rpart[0] != 0) {
@@ -3325,10 +3661,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
 	if (kernel_size < sizeof(*mh)) {
 		print("kernel image %x is smaller than a Mach-O header\n", kernel_size);
+		boot_dbg_log("ERROR: Kernel image smaller than Mach-O header!", 0xff453a);
+		set_kernel_fail("kernel image too small");
+		boot_dbg_pause("Truncated Mach-O.");
 		return 0;
 	}
 	if (mh->magic != MH_MAGIC_64) {
 		print("kernel is not a 64-bit Mach-O\n");
+		boot_dbg_printf(0xff453a, "ERROR: Kernel is not a 64-bit Mach-O! (magic 0x%x)", (uint64_t)mh->magic);
+		set_kernel_fail("not 64-bit Mach-O");
+		boot_dbg_pause("Invalid Mach-O 64-bit header.");
 		return 0;
 	}
 	if (mh->ncmds == 0 || mh->ncmds > 128 ||
@@ -3336,6 +3678,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	    mh->sizeofcmds > kernel_size - sizeof(*mh)) {
 		print("kernel has a bad load-command table (ncmds %d sizeofcmds %x)\n",
 		    (uint64_t)mh->ncmds, (uint64_t)mh->sizeofcmds);
+		boot_dbg_log("ERROR: Corrupt load command table in Mach-O!", 0xff453a);
+		set_kernel_fail("bad load commands");
+		boot_dbg_pause("Bad load command table.");
 		return 0;
 	}
 
@@ -3348,12 +3693,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    lc->cmdsize < sizeof(*lc) || (lc->cmdsize & 7) != 0 ||
 		    (const uint8_t *)lc + lc->cmdsize > cmd_end) {
 			print("kernel load command %d overruns the table\n", (uint64_t)i);
+			boot_dbg_printf(0xff453a, "ERROR: Load command %d overruns table", (uint64_t)i);
+			set_kernel_fail("load command overrun");
+			boot_dbg_pause("Load command corrupted.");
 			return 0;
 		}
 		if (lc->cmd == LC_SEGMENT_64) {
 			const struct segment_command_64 *sg = (const void *)lc;
 			if (lc->cmdsize < sizeof(*sg)) {
 				print("kernel segment command %d is too small\n", (uint64_t)i);
+				boot_dbg_printf(0xff453a, "ERROR: Segment command %d is too small", (uint64_t)i);
+				set_kernel_fail("segment command too small");
+				boot_dbg_pause("Corrupt segment command.");
 				return 0;
 			}
 			if (sg->vmsize == 0) {
@@ -3363,6 +3714,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			    sg->vmaddr + sg->vmsize < sg->vmaddr ||
 			    sg->fileoff > kernel_size || sg->filesize > kernel_size - sg->fileoff) {
 				print("kernel segment '%.16s' is out of bounds\n", sg->segname);
+				boot_dbg_printf(0xff453a, "ERROR: Segment '%.16s' out of bounds", sg->segname);
+				set_kernel_fail("segment out of bounds");
+				boot_dbg_pause("Segment out of bounds.");
 				return 0;
 			}
 			if (sg->vmaddr < vm_lo) {
@@ -3375,20 +3729,33 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			/* cmd, cmdsize, flavor, count, x0..x28, fp, lr, sp, pc */
 			if (lc->cmdsize < 16 + 33 * 8) {
 				print("kernel thread command is too small\n");
+				boot_dbg_log("ERROR: Kernel thread command is too small", 0xff453a);
+				set_kernel_fail("thread command too small");
+				boot_dbg_pause("Corrupt thread command.");
 				return 0;
 			}
 			entry_va = ((const uint64_t *)((const uint8_t *)lc + 16))[32];
 		}
 	}
 	print("kernel va %x..%x entry %x (image %x bytes)\n", vm_lo, vm_hi, entry_va, kernel_size);
+	boot_dbg_printf(0x30d158, "      Mach-O parsed: vm 0x%x..0x%x entry 0x%x (%d cmds)",
+		vm_lo, vm_hi, entry_va, mh->ncmds);
 	if (vm_lo == ~0ULL || vm_hi <= vm_lo || vm_hi - vm_lo > MAX_MEM_SIZE ||
 	    vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET ||
 	    vm_hi > KERNEL_VIRT_BASE + MAX_MEM_SIZE ||
 	    entry_va < vm_lo || entry_va >= vm_hi) {
 		print("unexpected kernel layout\n");
+		boot_dbg_log("ERROR: Unexpected kernel layout (virtual address out of range)!", 0xff453a);
+		set_kernel_fail("unexpected kernel layout");
+		boot_dbg_pause("Invalid kernel layout.");
 		return 0;
 	}
+
+	boot_dbg_log("[4/7] Allocating kernel DRAM memory window...", 0xffffff);
 	if (!choose_window(&pi)) {
+		boot_dbg_log("      ERROR: choose_window failed to find contiguous DRAM!", 0xff453a);
+		set_kernel_fail("cannot alloc kernel window");
+		boot_dbg_pause("DRAM window allocation failed.");
 		return 0;
 	}
 
@@ -3396,8 +3763,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	uint64_t win_end = win_base + win_size;
+	boot_dbg_printf(0x30d158, "      Memory window: pa 0x%x..0x%x (%d MB), slide=0x%x",
+		win_base, win_end, (win_size >> 20), slide);
 	if (kern_lo < win_base || kern_hi < kern_lo || kern_hi > win_end) {
 		print("kernel does not fit the claimed window (%x..%x in %x..%x)\n", kern_lo, kern_hi, win_base, win_end);
+		boot_dbg_log("ERROR: Kernel does not fit claimed memory window!", 0xff453a);
+		set_kernel_fail("kernel outside memory window");
+		boot_dbg_pause("Window fit failed.");
 		return 0;
 	}
 	/* The ramdisk must sit inside the kernel's static mapping, i.e. below topOfKernelData. */
@@ -3467,6 +3839,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	/* --- load segments -------------------------------------------------- */
+	boot_dbg_log("[5/7] Copying Mach-O segments to physical memory...", 0xffffff);
 	lc = (const struct load_command *)(mh + 1);
 	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const uint8_t *)lc + lc->cmdsize)) {
 		const struct segment_command_64 *sg = (const void *)lc;
@@ -3477,16 +3850,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		memcpy((void *)(sg->vmaddr + slide), kernel + sg->fileoff, sg->filesize);
 	}
 	print("kernel loaded at pa %x..%x\n", kern_lo, kern_hi);
+	boot_dbg_printf(0x30d158, "      Kernel mapped: pa 0x%x..0x%x", kern_lo, kern_hi);
 	if (rd_resident) {
 		print("resident ramdisk at pa %x size %x\n", rd_pa, rd_size);
+		boot_dbg_printf(0x30d158, "[6/7] Resident ramdisk at pa 0x%x (%d KB)", rd_pa, (rd_size >> 10));
 	} else if (rd_size != 0) {
+		boot_dbg_printf(0xffffff, "[6/7] Loading APFS root ramdisk from '%s'+0x%x...", pi.rpart, pi.roff);
+		boot_dbg_printf(0x8e8e93, "      Target pa: 0x%x, Size: %d KB", rd_pa, (rd_size >> 10));
 		memset((void *)rd_pa, 0, rd_size);
 		if (pi.ramdisk != NULL) {
 			memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
 		} else if (!read_partition_into(pi.rpart, pi.roff, (void *)rd_pa, pi.ramdisk_size)) {
+			boot_dbg_log("      ERROR: Failed to read root ramdisk from partition!", 0xff453a);
+			set_kernel_fail("ramdisk partition read failed");
+			boot_dbg_pause("Ramdisk load failed.");
 			return 0;
 		}
 		print("ramdisk at pa %x size %x\n", rd_pa, rd_size);
+		boot_dbg_printf(0x30d158, "      APFS root ramdisk loaded (%d bytes)", pi.ramdisk_size);
+	} else {
+		boot_dbg_log("[6/7] No ramdisk configured (root on flash)", 0x8e8e93);
 	}
 	if (rd1_size != 0) {
 		print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
@@ -3967,6 +4350,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
+
+	boot_dbg_log("[7/7] Generating Apple Device Tree & boot_args...", 0xffffff);
+	boot_dbg_printf(0x30d158, "      DT: pa 0x%x (%d bytes), boot_args: pa 0x%x", dt_pa, dt_len, ba_pa);
+	boot_dbg_printf(0x64d2ff, "      boot-args: %s", ba->commandLine);
+	boot_dbg_printf(0x8e8e93, "      Display: base 0x%x (%dx%d stride %d)",
+		ba->video.v_baseAddr, ba->video.v_width, ba->video.v_height, ba->video.v_rowBytes);
+	if (kernel_mpidr != this_mpidr) {
+		boot_dbg_printf(0xffd60a, "      Target core: 0x%x (loader on 0x%x)", kernel_mpidr, this_mpidr);
+	}
+	boot_dbg_printf(0x30d158, ">> Ready to jump! Entrypoint: 0x%x (EL1)", entry_va + slide);
+	boot_dbg_log("   Cleaning caches and handing off to XNU...", 0x8e8e93);
+	menu_flush();
+	BS->stall(1500000); /* 1.5 seconds so user can read the console on screen */
+
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
@@ -4015,18 +4412,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				/* the kernel still has that core; what it logged can be had all the same */
 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
 				    (uint64_t)SILENCE_SECONDS);
+				boot_dbg_printf(0xff453a, "THE KERNEL HUNG on core 0x%x: no sign of life for %d s", kernel_mpidr,
+				    (uint64_t)SILENCE_SECONDS);
 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
 				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
+				boot_dbg_pause("Kernel execution hung.");
 				return 1;
 			} else if (status != 0) {
 				/* the kernel was told it would be on that core (return path, device tree): no second try */
 				if (status == OTHER_CPU_NOT_STARTED) {
 					print("core %x was started but never arrived\n", kernel_mpidr);
+					boot_dbg_printf(0xff453a, "core 0x%x was started but never arrived", kernel_mpidr);
 				} else {
 					print("core %x did not start: PSCI error %d\n", kernel_mpidr, (uint64_t)-status);
+					boot_dbg_printf(0xff453a, "core 0x%x did not start: PSCI error %d", kernel_mpidr, (uint64_t)-status);
 				}
 				set_result("no-such-core", (uint64_t)(status < 0 ? -status : status), 0);
 				write_logs(NULL, 0);
+				boot_dbg_pause("Secondary CPU failed to start.");
 				return 1;
 			}
 		} else {
@@ -4096,18 +4499,23 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	} else {
 		print("kernel returned: reason %d, log at %x, %d bytes\n", reason,
 		    (uint64_t)(uintptr_t)klog, klog_len);
+		boot_dbg_printf(0xff9f0a, ">> Kernel returned: reason %d, log %d bytes", reason, klog_len);
 		if (reason == 2) {
 			print("STOPPED AT CHECKPOINT %d\n", loader_ctx[CTX_ESR]);
+			boot_dbg_printf(0xffd60a, "   STOPPED AT CHECKPOINT %d", loader_ctx[CTX_ESR]);
 			set_result("checkpoint", loader_ctx[CTX_ESR], 0);
 		} else if (reason == 1) {
 			print("EARLY KERNEL EXCEPTION: esr=%x elr=%x far=%x lr=%x sp=%x\n", loader_ctx[CTX_ESR], loader_ctx[CTX_ELR],
 			    loader_ctx[CTX_FAR], loader_ctx[CTX_LR], loader_ctx[CTX_KSP]);
+			boot_dbg_printf(0xff453a, "   EARLY EXCEPTION: ESR=0x%x ELR=0x%x FAR=0x%x",
+			    loader_ctx[CTX_ESR], loader_ctx[CTX_ELR], loader_ctx[CTX_FAR]);
 			print("  (pa-va slide %x: subtract it from physical addresses to symbolicate)\n", slide);
 			set_result("early-exception", 0, loader_ctx[CTX_ELR]);
 			klog_len = klog_len > (1u << 20) ? 0 : klog_len;
 		} else {
 			set_result("returned", klog_len, 0);
 		}
+		boot_dbg_pause("Kernel returned.");
 	}
 	write_logs(klog, klog_len);
 	return 1;
@@ -4631,105 +5039,7 @@ usb_command_loop(void)
 /* y2s: the boot menu, USB through EFI_USBFN_IO_PROTOCOL, Download Mode       */
 /* (PLANS/09-standalone.md)                                                  */
 
-#include "menu_font.h"
-
 #define STAGE_SIZE      (96ULL << 20)   /* stage_buf: where downloads land on y2s (a whole recovery image) */
-
-/* the panel, through the firmware's framebuffer */
-static uint32_t
-menu_rgb(uint32_t rgb)
-{
-	/* GOP pixel format 0 is RGBX in memory (R first), 1 BGRX */
-	if (GOP != NULL && GOP->mode->info->pixel_format == 0) {
-		return ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
-	}
-	return rgb;
-}
-
-static void
-menu_fill(int x, int y, int w, int h, uint32_t rgb, int radius)
-{
-	uint32_t c = menu_rgb(rgb);
-
-	for (int j = 0; j < h; j++) {
-		int py = y + j;
-
-		if (py < 0 || py >= (int)SCREEN.height) {
-			continue;
-		}
-		uint32_t *row = (uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)py * SCREEN.stride);
-		int inset = 0;
-
-		if (radius > 0 && (j < radius || j >= h - radius)) {
-			int dy = j < radius ? radius - 1 - j : j - (h - radius);
-
-			/* the first x of the row inside a corner circle of this radius */
-			inset = radius;
-			while (inset > 0 && (radius - inset) * (radius - inset) + dy * dy < radius * radius) {
-				inset--;
-			}
-		}
-		for (int i = inset; i < w - inset; i++) {
-			int px = x + i;
-
-			if (px >= 0 && px < (int)SCREEN.width) {
-				row[px] = c;
-			}
-		}
-	}
-}
-
-static int
-menu_text_width(const char *s, int scale)
-{
-	return (int)str_len(s) * 8 * scale;
-}
-
-static void
-menu_text(int x, int y, const char *s, int scale, uint32_t rgb)
-{
-	uint32_t c = menu_rgb(rgb);
-
-	for (; *s; s++, x += 8 * scale) {
-		const unsigned char *glyph = menu_font + (unsigned char)*s * 16;
-
-		for (int gy = 0; gy < 16; gy++) {
-			for (int gx = 0; gx < 8; gx++) {
-				if (!(glyph[gy] & (1u << gx))) {
-					continue;
-				}
-				for (int sy = 0; sy < scale; sy++) {
-					int py = y + gy * scale + sy;
-
-					if (py < 0 || py >= (int)SCREEN.height) {
-						continue;
-					}
-					uint32_t *row = (uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)py * SCREEN.stride);
-
-					for (int sx = 0; sx < scale; sx++) {
-						int px = x + gx * scale + sx;
-
-						if (px >= 0 && px < (int)SCREEN.width) {
-							row[px] = c;
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-static void
-menu_text_center(int y, const char *s, int scale, uint32_t rgb)
-{
-	menu_text(((int)SCREEN.width - menu_text_width(s, scale)) / 2, y, s, scale, rgb);
-}
-
-static void
-menu_flush(void)
-{
-	clean_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
-}
 
 enum { MENU_BOOT, MENU_USB, MENU_DOWNLOAD, MENU_REBOOT, MENU_OFF, MENU_COUNT };
 static const char *const menu_items[MENU_COUNT] = { "Boot iOS", "Log access (USB)", "Download Mode", "Reboot", "Power off" };
@@ -4774,28 +5084,6 @@ menu_draw(int selected, const char *banner, int countdown)
 	menu_text_center((int)SCREEN.height - 360, "Volume Up / Down: move", 3, 0x8e8e93);
 	menu_text_center((int)SCREEN.height - 290, "Power: select", 3, 0x8e8e93);
 	menu_flush();
-}
-
-/* a key, or 0 for none: 'u' up, 'd' down, 's' select */
-static int
-menu_key(void)
-{
-	efi_simple_text_input *in = (efi_simple_text_input *)ST->con_in;
-	efi_input_key key;
-
-	if (in == NULL || EFI_ERROR(in->read_key_stroke(in, &key))) {
-		return 0;
-	}
-	if (key.scan_code == EFI_SCAN_UP || key.scan_code == EFI_SCAN_LEFT) {
-		return 'u';
-	}
-	if (key.scan_code == EFI_SCAN_DOWN || key.scan_code == EFI_SCAN_RIGHT) {
-		return 'd';
-	}
-	if (key.unicode_char == '\r' || key.unicode_char == '\n' || key.scan_code == EFI_SCAN_ESC) {
-		return 's';
-	}
-	return 'x';
 }
 
 /* the choice: `wait` seconds untouched boot iOS (0: wait for a key) */
@@ -5454,14 +5742,11 @@ y2s_menu_loop(void)
 			choice = MENU_BOOT;
 		}
 		if (choice == MENU_BOOT) {
-			menu_fill(0, 0, (int)SCREEN.width, (int)SCREEN.height, 0x000000, 0);
-			menu_text_center((int)SCREEN.height / 2 - 40, "Starting iOS", 5, 0xffffff);
-			menu_flush();
 			log_len = 0;
 			print("== XNULOADER run (menu) ==\n");
 			if (!run_kernel(0, 0)) {
 				flush_log();            /* (why, from this loader's own lines, for Log access) */
-				banner = "iOS did not start: see Log access";
+				banner = kernel_fail_reason;
 			} else {
 				banner = "iOS returned: its log is saved (Log access)";
 			}
@@ -5578,6 +5863,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
+	storage_connect_all();
 
 	print("== XNULOADER v3 ==\n");
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
